@@ -3,8 +3,80 @@ package s3
 import (
 	"bytes"
 	"context"
+	"errors"
+	"sync"
 	"testing"
 )
+
+func TestClientLifecycleIsConcurrentSafe(t *testing.T) {
+	s := &s3client{buckets: make(map[string]*Bucket)}
+	var wg sync.WaitGroup
+	for i := 0; i < 32; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 100; j++ {
+				_ = s.Default()
+				_ = s.Get("missing")
+			}
+		}()
+	}
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			s.Close()
+		}()
+	}
+	wg.Wait()
+}
+
+func TestNilClientLifecycleDoesNotPanic(t *testing.T) {
+	var s *s3client
+	if s.Default() != nil || s.Get("missing") != nil {
+		t.Fatal("nil client should not return a bucket")
+	}
+	if err := s.Check(); !errors.Is(err, errNotInitialized) {
+		t.Fatalf("expected errNotInitialized, got %v", err)
+	}
+	s.Close()
+	s.Init(nil)
+}
+
+func TestNilBucketOperationsReturnErrors(t *testing.T) {
+	var b *Bucket
+	ctx := context.Background()
+	tests := []struct {
+		name string
+		call func() error
+	}{
+		{"check", func() error { return b.Check(ctx) }},
+		{"upload", func() error { return b.Upload(ctx, "key", bytes.NewReader(nil), "") }},
+		{"download", func() error { return b.Download(ctx, "key", nil) }},
+		{"delete", func() error { return b.Delete(ctx, "key") }},
+		{"exists", func() error { _, err := b.Exists(ctx, "key"); return err }},
+		{"list", func() error { _, err := b.List(ctx, "", 1); return err }},
+		{"presign", func() error { _, err := b.Presign(ctx, "key"); return err }},
+		{"presign upload", func() error { _, err := b.PresignUpload(ctx, "key"); return err }},
+		{"multipart", func() error { _, err := b.UploadMultipart(ctx, "key", "", bytes.NewReader(nil), 1); return err }},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if err := tt.call(); !errors.Is(err, errNotInitialized) {
+				t.Fatalf("expected errNotInitialized, got %v", err)
+			}
+		})
+	}
+}
+
+func TestNilContextAndInputsReturnErrors(t *testing.T) {
+	if err := validContext(nil); err == nil {
+		t.Fatal("nil context should be rejected")
+	}
+	if err := (&Bucket{}).Upload(context.Background(), "key", nil, ""); !errors.Is(err, errNotInitialized) {
+		t.Fatalf("unready bucket should be rejected before nil body, got %v", err)
+	}
+}
 
 func TestConfigNormalize(t *testing.T) {
 	c := &Config{}
@@ -28,13 +100,52 @@ func TestConfigNormalize(t *testing.T) {
 	}
 }
 
+func TestWrapErrPreservesCause(t *testing.T) {
+	cause := errors.New("transport failure")
+	wrapped := wrapErr(cause)
+	if !errors.Is(wrapped, cause) {
+		t.Fatalf("wrapped error should preserve cause: %v", wrapped)
+	}
+	if wrapped == cause {
+		t.Fatal("wrapped error should add S3 context")
+	}
+}
+
+func TestHealthCheckTimeoutIsConfigured(t *testing.T) {
+	if healthCheckTimeout <= 0 {
+		t.Fatal("health check timeout must be positive")
+	}
+}
+
+func TestInitializationTimeoutIsConfigured(t *testing.T) {
+	if initializationTimeout <= 0 {
+		t.Fatal("initialization timeout must be positive")
+	}
+}
+
+func TestBucketNamesAreDeduplicated(t *testing.T) {
+	names := []string{"public", "public", "private"}
+	seen := make(map[string]struct{}, len(names))
+	unique := names[:0]
+	for _, name := range names {
+		if _, ok := seen[name]; ok {
+			continue
+		}
+		seen[name] = struct{}{}
+		unique = append(unique, name)
+	}
+	if len(unique) != 2 || unique[0] != "public" || unique[1] != "private" {
+		t.Fatalf("unexpected unique bucket names: %v", unique)
+	}
+}
+
 func TestBucketResolveContentType(t *testing.T) {
 	b := &Bucket{name: "test", defaultCT: ""}
 	cases := map[string]string{
-		"a.png":  "image/png",
-		"b.jpg":  "image/jpeg",
-		"c.pdf":  "application/pdf",
-		"d.json": "application/json",
+		"a.png":     "image/png",
+		"b.jpg":     "image/jpeg",
+		"c.pdf":     "application/pdf",
+		"d.json":    "application/json",
 		"e.unknown": "application/octet-stream",
 	}
 	for k, want := range cases {

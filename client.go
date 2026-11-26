@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"path/filepath"
 	"strings"
@@ -49,6 +50,19 @@ var (
 
 var logger = gologger.GetLogger()
 
+var errNotInitialized = errors.New("s3client 未初始化")
+
+const healthCheckTimeout = 5 * time.Second
+
+const initializationTimeout = 30 * time.Second
+
+func validContext(ctx context.Context) error {
+	if ctx == nil {
+		return errors.New("context 不能为 nil")
+	}
+	return nil
+}
+
 // NewS3 创建（或返回单例）S3 存储插件
 func NewS3() *s3client {
 	once.Do(func() {
@@ -65,6 +79,10 @@ func GetS3() *s3client {
 // Init 实现 mgin.MginPlugin 接口，解析配置并建立客户端。
 // configData 为 go.s3 节点对应的 yaml 字节。
 func (s *s3client) Init(configData []byte) {
+	if s == nil {
+		logger.Error("[s3client] nil receiver，未初始化")
+		return
+	}
 	if len(configData) == 0 {
 		logger.Error("[s3client] 配置为空，未初始化")
 		return
@@ -79,8 +97,6 @@ func (s *s3client) Init(configData []byte) {
 		logger.Error("[s3client] endpoint 未配置，S3 插件未初始化")
 		return
 	}
-	s.cfg = cfg
-
 	// 构造 aws.Config
 	loadOpts := []func(*awsconfig.LoadOptions) error{
 		awsconfig.WithRegion(cfg.Region),
@@ -90,13 +106,13 @@ func (s *s3client) Init(configData []byte) {
 		loadOpts = append(loadOpts, awsconfig.WithCredentialsProvider(
 			credentials.NewStaticCredentialsProvider(cfg.AccessKey, cfg.SecretKey, cfg.SessionToken)))
 	}
-	awscfg, err := awsconfig.LoadDefaultConfig(context.Background(), loadOpts...)
+	initCtx, cancel := context.WithTimeout(context.Background(), initializationTimeout)
+	awscfg, err := awsconfig.LoadDefaultConfig(initCtx, loadOpts...)
+	cancel()
 	if err != nil {
 		logger.Error("[s3client] AWS 配置加载失败: {endpoint=" + cfg.Endpoint + ", region=" + cfg.Region + "}, " + err.Error())
 		return
 	}
-	s.awsCfg = awscfg
-
 	// 构建桶客户端
 	bucketNames := make([]string, 0)
 	if len(cfg.Buckets) == 0 {
@@ -112,28 +128,49 @@ func (s *s3client) Init(configData []byte) {
 			}
 		}
 	}
-	for _, name := range bucketNames {
-		b := s.newBucket(name)
-		s.buckets[name] = b
-		s.order = append(s.order, name)
+	if len(bucketNames) == 0 {
+		logger.Error("[s3client] 未配置有效桶名，S3 插件未初始化")
+		return
 	}
+	seen := make(map[string]struct{}, len(bucketNames))
+	uniqueNames := bucketNames[:0]
+	for _, name := range bucketNames {
+		if _, exists := seen[name]; exists {
+			continue
+		}
+		seen[name] = struct{}{}
+		uniqueNames = append(uniqueNames, name)
+	}
+	bucketNames = uniqueNames
+	newBuckets := make(map[string]*Bucket, len(bucketNames))
+	newOrder := make([]string, 0, len(bucketNames))
+	for _, name := range bucketNames {
+		newBuckets[name] = newBucket(cfg, awscfg, name)
+		newOrder = append(newOrder, name)
+	}
+	s.clientMu.Lock()
+	s.cfg = cfg
+	s.awsCfg = awscfg
+	s.buckets = newBuckets
+	s.order = newOrder
+	s.clientMu.Unlock()
 	logger.Info("[s3client] 存储插件已初始化, endpoint=" + cfg.Endpoint + ", 桶=" + strings.Join(bucketNames, ","))
 }
 
 // newBucket 为指定桶名构造客户端与上传/下载管理器
-func (s *s3client) newBucket(name string) *Bucket {
+func newBucket(cfg *Config, awsCfg aws.Config, name string) *Bucket {
 	defaultCT := ""
-	pathStyle := s.cfg.pathStyle()
-	for _, b := range s.cfg.Buckets {
+	pathStyle := cfg.pathStyle()
+	for _, b := range cfg.Buckets {
 		if b.Name == name {
 			defaultCT = b.DefaultContentType
 		}
 	}
 	// 共享底层 client，按 pathStyle 决定是否路径风格
-	client := s3.NewFromConfig(s.awsCfg, func(o *s3.Options) {
-		o.BaseEndpoint = aws.String(s.cfg.Endpoint)
+	client := s3.NewFromConfig(awsCfg, func(o *s3.Options) {
+		o.BaseEndpoint = aws.String(cfg.Endpoint)
 		o.UsePathStyle = pathStyle
-		o.Region = s.cfg.Region
+		o.Region = cfg.Region
 	})
 	return &Bucket{
 		name:      name,
@@ -141,20 +178,24 @@ func (s *s3client) newBucket(name string) *Bucket {
 		client:    client,
 		presign:   s3.NewPresignClient(client),
 		uploader: manager.NewUploader(client, func(u *manager.Uploader) {
-			u.PartSize = s.cfg.UploadPartSize
-			u.MaxUploadParts = int32(s.cfg.MaxUploadParts)
+			u.PartSize = cfg.UploadPartSize
+			u.MaxUploadParts = int32(cfg.MaxUploadParts)
 		}),
 		downloader: manager.NewDownloader(client, func(d *manager.Downloader) {
-			d.PartSize = s.cfg.DownloadPartSize
-			d.Concurrency = s.cfg.MaxDownloadParts
+			d.PartSize = cfg.DownloadPartSize
+			d.Concurrency = cfg.MaxDownloadParts
 		}),
-		partSize: s.cfg.UploadPartSize,
-		sem:      make(chan struct{}, 64),
+		partSize:      cfg.UploadPartSize,
+		presignExpiry: cfg.presignDuration(),
+		sem:           make(chan struct{}, 64),
 	}
 }
 
 // Default 返回默认桶（buckets 第一个，或 singleBucket）
 func (s *s3client) Default() *Bucket {
+	if s == nil {
+		return nil
+	}
 	s.clientMu.RLock()
 	defer s.clientMu.RUnlock()
 	if len(s.order) == 0 {
@@ -165,6 +206,9 @@ func (s *s3client) Default() *Bucket {
 
 // Get 按桶名返回桶客户端，不存在返回 nil
 func (s *s3client) Get(name string) *Bucket {
+	if s == nil {
+		return nil
+	}
 	s.clientMu.RLock()
 	defer s.clientMu.RUnlock()
 	return s.buckets[name]
@@ -172,8 +216,13 @@ func (s *s3client) Get(name string) *Bucket {
 
 // Close 实现 mgin.MginPlugin 接口。S3 客户端无持久连接，此处仅做清理。
 func (s *s3client) Close() {
+	if s == nil {
+		return
+	}
 	s.clientMu.Lock()
 	s.buckets = make(map[string]*Bucket)
+	s.cfg = nil
+	s.awsCfg = aws.Config{}
 	s.order = nil
 	s.clientMu.Unlock()
 	logger.Info("[s3client] 存储插件已关闭")
@@ -181,32 +230,53 @@ func (s *s3client) Close() {
 
 // Check 实现 mgin.MginPlugin 接口，对默认桶做一次 HeadBucket 探活。
 func (s *s3client) Check() error {
+	if s == nil {
+		return errNotInitialized
+	}
 	b := s.Default()
 	if b == nil {
-		return errors.New("s3client 未初始化")
+		return errNotInitialized
 	}
-	return b.Check(context.Background())
+	ctx, cancel := context.WithTimeout(context.Background(), healthCheckTimeout)
+	defer cancel()
+	return b.Check(ctx)
 }
 
 // ---------------------------------------------------------------- Bucket
 
 // Bucket 代表一个 s3client 桶的客户端，提供上传/下载/删除/列举/预签名/分片上传等操作。
 type Bucket struct {
-	name       string
-	defaultCT  string
-	client     *s3.Client
-	presign    *s3.PresignClient
-	uploader   *manager.Uploader
-	downloader *manager.Downloader
-	partSize   int64
-	sem        chan struct{}
+	name          string
+	defaultCT     string
+	client        *s3.Client
+	presign       *s3.PresignClient
+	uploader      *manager.Uploader
+	downloader    *manager.Downloader
+	partSize      int64
+	presignExpiry time.Duration
+	sem           chan struct{}
 }
 
-// Name 返回桶名
-func (b *Bucket) Name() string { return b.name }
+func (b *Bucket) ready(ctx context.Context) error {
+	if b == nil || b.client == nil || b.presign == nil || b.uploader == nil || b.downloader == nil {
+		return errNotInitialized
+	}
+	return validContext(ctx)
+}
+
+// Name 返回桶名。
+func (b *Bucket) Name() string {
+	if b == nil {
+		return ""
+	}
+	return b.name
+}
 
 // Check 探活
 func (b *Bucket) Check(ctx context.Context) error {
+	if err := b.ready(ctx); err != nil {
+		return err
+	}
 	_, err := b.client.HeadBucket(ctx, &s3.HeadBucketInput{Bucket: aws.String(b.name)})
 	return err
 }
@@ -220,6 +290,12 @@ func (b *Bucket) Put(ctx context.Context, key string, data []byte, contentType s
 // contentType 为空时使用桶的默认类型，再为空时按扩展名推断，仍为空则 application/octet-stream。
 // 对于 *bytes.Reader 会自动判断是否超过单片大小从而选用分片上传；其他 Reader 走 PutObject。
 func (b *Bucket) Upload(ctx context.Context, key string, body io.Reader, contentType string) error {
+	if err := b.ready(ctx); err != nil {
+		return err
+	}
+	if body == nil {
+		return errors.New("body 不能为 nil")
+	}
 	if contentType == "" {
 		contentType = b.resolveContentType(key)
 	}
@@ -245,6 +321,12 @@ func (b *Bucket) UploadBytes(ctx context.Context, key string, data []byte, conte
 
 // Download 将指定 key 的内容写入 w（io.Writer），大文件自动分片下载。
 func (b *Bucket) Download(ctx context.Context, key string, w io.WriterAt) error {
+	if err := b.ready(ctx); err != nil {
+		return err
+	}
+	if w == nil {
+		return errors.New("writer 不能为 nil")
+	}
 	_, err := b.downloader.Download(ctx, w, &s3.GetObjectInput{
 		Bucket: aws.String(b.name),
 		Key:    aws.String(key),
@@ -263,6 +345,9 @@ func (b *Bucket) DownloadBytes(ctx context.Context, key string) ([]byte, error) 
 
 // Delete 删除指定 key，不存在不报错。
 func (b *Bucket) Delete(ctx context.Context, key string) error {
+	if err := b.ready(ctx); err != nil {
+		return err
+	}
 	_, err := b.client.DeleteObject(ctx, &s3.DeleteObjectInput{
 		Bucket: aws.String(b.name),
 		Key:    aws.String(key),
@@ -279,6 +364,9 @@ func (b *Bucket) Delete(ctx context.Context, key string) error {
 
 // Exists 判断 key 是否存在
 func (b *Bucket) Exists(ctx context.Context, key string) (bool, error) {
+	if err := b.ready(ctx); err != nil {
+		return false, err
+	}
 	_, err := b.client.HeadObject(ctx, &s3.HeadObjectInput{
 		Bucket: aws.String(b.name),
 		Key:    aws.String(key),
@@ -300,6 +388,9 @@ func (b *Bucket) Exists(ctx context.Context, key string) (bool, error) {
 // List 列举桶内对象，prefix 为前缀过滤，max 为最大返回数量（<=0 取 1000）。
 // 返回的 ObjectInfo 含 Key/Size/LastModified/ETag/ContentType。
 func (b *Bucket) List(ctx context.Context, prefix string, max int32) ([]ObjectInfo, error) {
+	if err := b.ready(ctx); err != nil {
+		return nil, err
+	}
 	if max <= 0 {
 		max = 1000
 	}
@@ -310,6 +401,9 @@ func (b *Bucket) List(ctx context.Context, prefix string, max int32) ([]ObjectIn
 	})
 	if err != nil {
 		return nil, wrapErr(err)
+	}
+	if out == nil {
+		return nil, errors.New("S3 返回空的列举结果")
 	}
 	list := make([]ObjectInfo, 0, len(out.Contents))
 	for _, o := range out.Contents {
@@ -325,24 +419,36 @@ func (b *Bucket) List(ctx context.Context, prefix string, max int32) ([]ObjectIn
 
 // Presign 生成下载预签名 URL，有效期使用配置的 presignExpiry。
 func (b *Bucket) Presign(ctx context.Context, key string) (string, error) {
+	if err := b.ready(ctx); err != nil {
+		return "", err
+	}
 	req, err := b.presign.PresignGetObject(ctx, &s3.GetObjectInput{
 		Bucket: aws.String(b.name),
 		Key:    aws.String(key),
-	}, s3.WithPresignExpires(GetS3().cfg.presignDuration()))
+	}, s3.WithPresignExpires(b.presignExpiry))
 	if err != nil {
 		return "", wrapErr(err)
+	}
+	if req == nil {
+		return "", errors.New("S3 返回空的预签名请求")
 	}
 	return req.URL, nil
 }
 
 // PresignUpload 生成上传预签名 URL（客户端直传）。
 func (b *Bucket) PresignUpload(ctx context.Context, key string) (string, error) {
+	if err := b.ready(ctx); err != nil {
+		return "", err
+	}
 	req, err := b.presign.PresignPutObject(ctx, &s3.PutObjectInput{
 		Bucket: aws.String(b.name),
 		Key:    aws.String(key),
-	}, s3.WithPresignExpires(GetS3().cfg.presignDuration()))
+	}, s3.WithPresignExpires(b.presignExpiry))
 	if err != nil {
 		return "", wrapErr(err)
+	}
+	if req == nil {
+		return "", errors.New("S3 返回空的预签名请求")
 	}
 	return req.URL, nil
 }
@@ -350,11 +456,20 @@ func (b *Bucket) PresignUpload(ctx context.Context, key string) (string, error) 
 // UploadMultipart 分片上传（适合超大文件）。
 // 返回最终 ETag。body 可分多次写入通过 partSize 控制单片大小。
 func (b *Bucket) UploadMultipart(ctx context.Context, key, contentType string, body io.Reader, partSize int64) (string, error) {
+	if err := b.ready(ctx); err != nil {
+		return "", err
+	}
+	if body == nil {
+		return "", errors.New("body 不能为 nil")
+	}
 	if contentType == "" {
 		contentType = b.resolveContentType(key)
 	}
 	if partSize <= 0 {
 		partSize = b.partSize
+	}
+	if partSize <= 0 || partSize > int64(int(^uint(0)>>1)) {
+		return "", errors.New("partSize 无效")
 	}
 	// 1) 创建分片任务
 	co, err := b.client.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{
@@ -365,18 +480,24 @@ func (b *Bucket) UploadMultipart(ctx context.Context, key, contentType string, b
 	if err != nil {
 		return "", wrapErr(err)
 	}
+	if co == nil || co.UploadId == nil || aws.ToString(co.UploadId) == "" {
+		return "", errors.New("S3 返回无效的 multipart upload ID")
+	}
 	uploadID := aws.ToString(co.UploadId)
 	parts := make([]types.CompletedPart, 0)
-	buf := make([]byte, partSize)
+	buf := make([]byte, int(partSize))
 	partNum := int32(1)
 	defer func() {
 		// 异常时中止分片任务，避免产生碎片
 		if err != nil {
-			_, _ = b.client.AbortMultipartUpload(context.Background(), &s3.AbortMultipartUploadInput{
+			_, abortErr := b.client.AbortMultipartUpload(context.Background(), &s3.AbortMultipartUploadInput{
 				Bucket:   aws.String(b.name),
 				Key:      aws.String(key),
 				UploadId: aws.String(uploadID),
 			})
+			if abortErr != nil {
+				logger.Error("[s3client] multipart 清理失败: " + wrapErr(abortErr).Error())
+			}
 		}
 	}()
 	for {
@@ -393,6 +514,10 @@ func (b *Bucket) UploadMultipart(ctx context.Context, key, contentType string, b
 			if perr != nil {
 				err = perr
 				return "", wrapErr(perr)
+			}
+			if out == nil {
+				err = errors.New("S3 返回空的分片上传结果")
+				return "", err
 			}
 			parts = append(parts, types.CompletedPart{
 				ETag:       out.ETag,
@@ -418,6 +543,9 @@ func (b *Bucket) UploadMultipart(ctx context.Context, key, contentType string, b
 	if cerr != nil {
 		err = cerr
 		return "", wrapErr(cerr)
+	}
+	if res == nil {
+		return "", errors.New("S3 返回空的 multipart 完成结果")
 	}
 	return aws.ToString(res.ETag), nil
 }
@@ -478,5 +606,5 @@ func wrapErr(err error) error {
 	if err == nil {
 		return nil
 	}
-	return err
+	return fmt.Errorf("s3: %w", err)
 }
